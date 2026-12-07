@@ -50,9 +50,9 @@ export default function RootLayout({
           <Footer />
         </CartProvider>
         <Script
-          src="https://js.paystack.co/v1/inline.js"
-          strategy="lazyOnload"
-        />
+  src="https://js.paystack.co/v1/inline.js"
+  strategy="afterInteractive"
+/>
       </body>
     </html>
   );
