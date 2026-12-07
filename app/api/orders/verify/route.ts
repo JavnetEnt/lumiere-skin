@@ -2,7 +2,7 @@
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 
-interface IncomingCartItem {
+interface IncomingOrderItem {
   id: string;
   name: string;
   price: number;
@@ -18,101 +18,142 @@ export async function POST(req: Request) {
       customerEmail,
       deliveryAddress,
       items,
-    }: {
-      reference: string;
-      customerName: string;
-      customerEmail: string;
-      deliveryAddress: string;
-      items: IncomingCartItem[];
+      totalAmountNaira,
     } = body;
 
-    if (!reference || !customerEmail || !items?.length) {
+    if (!reference) {
       return NextResponse.json(
-        { error: "Missing transaction reference, email, or cart items." },
+        { success: false, error: "Missing Paystack transaction reference." },
         { status: 400 }
       );
     }
 
-    // Prevent duplicate fulfillment if already verified
-    const existingOrder = await prisma.order.findUnique({
-      where: { paystackRef: reference },
-      include: { items: true },
-    });
-
-    if (existingOrder) {
-      return NextResponse.json({ success: true, order: existingOrder });
-    }
-
-    const secretKey = process.env.PAYSTACK_SECRET_KEY;
-    if (!secretKey) {
+    const paystackSecret = process.env.PAYSTACK_SECRET_KEY;
+    if (!paystackSecret) {
       return NextResponse.json(
-        { error: "Server Paystack secret key is not configured." },
+        {
+          success: false,
+          error: "Server PAYSTACK_SECRET_KEY is not configured.",
+        },
         { status: 500 }
       );
     }
 
-    // Verify transaction directly with Paystack API
+    // 1. Verify transaction directly with Paystack API
     const verifyRes = await fetch(
       `https://api.paystack.co/transaction/verify/${encodeURIComponent(reference)}`,
       {
         method: "GET",
         headers: {
-          Authorization: `Bearer ${secretKey}`,
+          Authorization: `Bearer ${paystackSecret}`,
           "Content-Type": "application/json",
         },
         cache: "no-store",
       }
     );
 
-    const verifyJson = await verifyRes.json();
+    const verifyData = await verifyRes.json();
 
-    if (!verifyRes.ok || !verifyJson.status || verifyJson.data?.status !== "success") {
+    if (
+      !verifyRes.ok ||
+      !verifyData.status ||
+      verifyData.data?.status !== "success"
+    ) {
       return NextResponse.json(
-        { error: "Paystack transaction could not be verified as successful." },
+        {
+          success: false,
+          error:
+            verifyData.message ||
+            "Paystack could not confirm payment. Check that public and secret keys match (Test vs Live).",
+        },
         { status: 400 }
       );
     }
 
-    // Confirm paid amount (in kobo) matches expected Naira total
-    const expectedTotalNaira = items.reduce(
-      (sum, item) => sum + item.price * item.quantity,
-      0
-    );
-    const paidAmountKobo = Number(verifyJson.data.amount);
+    const paidAmountKobo = Number(verifyData.data.amount || 0);
+    const verifiedAmountNaira =
+      Math.round(paidAmountKobo / 100) || Number(totalAmountNaira) || 0;
 
-    if (paidAmountKobo < expectedTotalNaira * 100) {
-      return NextResponse.json(
-        { error: "Paid amount does not match order subtotal." },
-        { status: 400 }
-      );
+    // 2. Prevent duplicate saves if webhook already recorded this paystackRef
+    const existingOrder = await prisma.order.findUnique({
+      where: { paystackRef: reference },
+      include: { items: true },
+    });
+
+    if (existingOrder) {
+      return NextResponse.json({
+        success: true,
+        order: existingOrder,
+      });
     }
 
-    // Persist verified order & line items in PostgreSQL
+    // 3. Create Order + nested OrderItem records matching your Prisma schema
+    const lineItems: IncomingOrderItem[] = Array.isArray(items) ? items : [];
+
     const order = await prisma.order.create({
       data: {
         paystackRef: reference,
-        customerName: customerName || "Guest Customer",
-        customerEmail,
-        deliveryAddress: deliveryAddress || "Clinic Pickup",
-        totalAmountNaira: expectedTotalNaira,
+        customerName: customerName || "Lumière Client",
+        customerEmail: customerEmail || verifyData.data.customer?.email || "",
+        deliveryAddress: deliveryAddress || "Clinic Pickup / Lagos",
+        totalAmountNaira: verifiedAmountNaira,
         paymentStatus: "PAID",
         items: {
-          create: items.map((item) => ({
+          create: lineItems.map((item) => ({
             productId: item.id,
             name: item.name,
-            unitPrice: item.price,
-            quantity: item.quantity,
+            unitPrice: Number(item.price) || 0,
+            quantity: Number(item.quantity) || 1,
           })),
         },
       },
       include: { items: true },
     });
 
-    return NextResponse.json({ success: true, order }, { status: 201 });
+    // 4. Send Resend confirmation email via REST API (non-blocking, zero extra packages)
+    if (process.env.RESEND_API_KEY && order.customerEmail) {
+      try {
+        const fromEmail =
+          process.env.RESEND_FROM_EMAIL ||
+          "Lumière Skin & Aesthetics <onboarding@resend.dev>";
+
+        await fetch("https://api.resend.com/emails", {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${process.env.RESEND_API_KEY}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            from: fromEmail,
+            to: [order.customerEmail],
+            subject: `Lumière Apothecary Order Confirmed (${reference})`,
+            html: `
+              <div style="font-family: sans-serif; color: #2D2426; max-width: 560px; margin: 0 auto;">
+                <h2 style="color: #E85D75;">Thank you for your Lumière order, ${order.customerName}!</h2>
+                <p>Your payment of <strong>₦${order.totalAmountNaira.toLocaleString()}</strong> has been confirmed.</p>
+                <p><strong>Reference:</strong> ${reference}</p>
+                <p><strong>Delivery Address:</strong> ${order.deliveryAddress}</p>
+                <p style="font-size: 13px; color: #6E5D61;">Our Lekki apothecary team is preparing your formulas for dispatch.</p>
+              </div>
+            `,
+          }),
+        });
+      } catch (emailErr) {
+        console.error("Resend email warning (order still saved):", emailErr);
+      }
+    }
+
+    return NextResponse.json({ success: true, order });
   } catch (error) {
-    console.error("Paystack order verification error:", error);
+    console.error("Order verification server error:", error);
     return NextResponse.json(
-      { error: "Internal server error verifying order." },
+      {
+        success: false,
+        error:
+          error instanceof Error
+            ? error.message
+            : "Internal server error verifying order",
+      },
       { status: 500 }
     );
   }
